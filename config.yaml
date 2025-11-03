@@ -1,0 +1,36 @@
+# ECF Expense Claim Tool Configuration
+
+# Input/Output Settings
+input_directory: "ECF_Chen_Yichi_202511/ECF_Chen_Yichi_202511"
+output_excel: "ECF_Chen_Yichi_202511/ECF_Chen_Yichi_202511/ECF_Chen Yichi_202511.xls"
+output_directory: "processed_receipts"
+
+# Processing Settings
+batch_mode: true
+overwrite_existing: false
+rename_files: true  # Set to true to rename PDF files based on extracted content
+
+# Excel Template Settings
+excel_template: null  # Optional: path to existing Excel template
+sheet_name: "Expense Details"
+
+# Parsing Settings
+date_format: "%Y-%m-%d"
+currency: "CNY"
+
+# DeepSeek API Settings (for AI-powered extraction)
+# Also supports AI-Trader style envs: OPENAI_API_KEY and OPENAI_API_BASE
+use_deepseek: true
+deepseek_model: "deepseek-chat"
+deepseek_api_url: "https://api.deepseek.com/v1/chat/completions"
+
+# Excel Knowledge Base (learned from samples)
+knowledge_base_file: "excel_format_knowledge.json"
+
+# Excel Writing Options
+autofit_columns: false  # Set to false to preserve original column widths
+
+# API Monitoring
+api_log_file: "logs/deepseek_api_calls.jsonl"  # Log file for API call details
+
+

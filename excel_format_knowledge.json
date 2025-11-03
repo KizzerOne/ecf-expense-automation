@@ -1,0 +1,425 @@
+{
+  "extraction_rules": {
+    "required_fields": [
+      {
+        "field_name": "receipt_date",
+        "pdf_patterns": [
+          "开票日期 :",
+          "开票日期：",
+          "开票日期"
+        ],
+        "extraction_method": "extract date after colon/semicolon, format: YYYY-MM-DD",
+        "required": true
+      },
+      {
+        "field_name": "invoice_number",
+        "pdf_patterns": [
+          "发票号码 :",
+          "发票号码：",
+          "发票号码"
+        ],
+        "extraction_method": "extract number after colon/semicolon",
+        "required": true
+      },
+      {
+        "field_name": "amount_excluding_vat",
+        "pdf_patterns": [
+          "金  额",
+          "金额",
+          "合 计",
+          "合计"
+        ],
+        "extraction_method": "extract numeric value from amount column before tax",
+        "required": true
+      },
+      {
+        "field_name": "vat_amount",
+        "pdf_patterns": [
+          "税  额",
+          "税额"
+        ],
+        "extraction_method": "extract numeric value from tax column",
+        "required": true
+      },
+      {
+        "field_name": "total_amount",
+        "pdf_patterns": [
+          "价税合计",
+          "价 税 合 计",
+          "（小写）"
+        ],
+        "extraction_method": "extract numeric value after currency symbol",
+        "required": true
+      },
+      {
+        "field_name": "vendor_name",
+        "pdf_patterns": [
+          "销售方",
+          "名称：",
+          "销 售 方 信 息"
+        ],
+        "extraction_method": "extract company name after '名称：' in seller section",
+        "required": true
+      },
+      {
+        "field_name": "expense_type",
+        "pdf_patterns": [
+          "*运输服务*",
+          "*餐饮服务*",
+          "项目名称"
+        ],
+        "extraction_method": "categorize based on project name: transportation or meals",
+        "required": true
+      },
+      {
+        "field_name": "trip_dates",
+        "pdf_patterns": [
+          "行程起止日期：",
+          "上车时间"
+        ],
+        "extraction_method": "extract date range from trip sheets",
+        "required": false
+      },
+      {
+        "field_name": "trip_locations",
+        "pdf_patterns": [
+          "起点",
+          "终点",
+          "出发地",
+          "到达地"
+        ],
+        "extraction_method": "extract from and to locations",
+        "required": false
+      }
+    ],
+    "optional_fields": [
+      {
+        "field_name": "trip_count",
+        "pdf_patterns": [
+          "共笔行程",
+          "共笔行程"
+        ],
+        "extraction_method": "extract number of trips"
+      },
+      {
+        "field_name": "mobile_number",
+        "pdf_patterns": [
+          "行程人手机号："
+        ],
+        "extraction_method": "extract phone number"
+      }
+    ],
+    "extraction_priority": [
+      "invoice_number → receipt_date → vendor_name → expense_type → amount_excluding_vat → vat_amount → total_amount → trip_details"
+    ]
+  },
+  "excel_mapping": {
+    "target_sheet": "Sheet1",
+    "header_row": 5,
+    "data_start_row": 7,
+    "column_mappings": {
+      "from_date": {
+        "column": "A",
+        "format": "YYYY-MM-DD",
+        "validation": "must be valid date"
+      },
+      "to_date": {
+        "column": "B",
+        "format": "DD/MM/YYYY",
+        "validation": "must be valid date"
+      },
+      "project_code": {
+        "column": "C",
+        "format": "text",
+        "validation": "must match pattern C.0020090.x"
+      },
+      "customer_name": {
+        "column": "D",
+        "format": "text",
+        "validation": "free text description"
+      },
+      "transport_mode": {
+        "column": "E",
+        "format": "text",
+        "validation": "Taxi(DiDi) or empty"
+      },
+      "receipt_number": {
+        "column": "F",
+        "format": "B{index}",
+        "validation": "sequential B1, B2, B3..."
+      },
+      "description": {
+        "column": "G",
+        "format": "text",
+        "validation": "free text with line breaks"
+      },
+      "mobile_phone_amount": {
+        "column": "I",
+        "format": "number",
+        "validation": "numeric, 2 decimal places"
+      },
+      "business_transport_amount": {
+        "column": "K",
+        "format": "number",
+        "validation": "numeric, 2 decimal places"
+      },
+      "business_transport_vat": {
+        "column": "L",
+        "format": "number",
+        "validation": "numeric, 2 decimal places"
+      },
+      "business_meal_amount": {
+        "column": "M",
+        "format": "number",
+        "validation": "numeric, 2 decimal places"
+      },
+      "business_hotel_amount": {
+        "column": "O",
+        "format": "number",
+        "validation": "numeric, 2 decimal places"
+      },
+      "others_amount": {
+        "column": "Q",
+        "format": "number",
+        "validation": "numeric, 2 decimal places"
+      },
+      "total_amount": {
+        "column": "S",
+        "format": "number",
+        "validation": "sum of amounts"
+      }
+    },
+    "row_structure": "each receipt occupies one row, with multiple trip details combined in description column"
+  },
+  "auto_fill_rules": {
+    "fixed_values": {
+      "project_code": {
+        "column": "C",
+        "value": "C.0020090.1",
+        "always_apply": true
+      },
+      "currency": {
+        "column": "R3",
+        "value": "RMB",
+        "always_apply": true
+      },
+      "base_location": {
+        "column": "K3",
+        "value": "Shanghai",
+        "always_apply": true
+      },
+      "department": {
+        "column": "M3",
+        "value": "CTO",
+        "always_apply": true
+      },
+      "employee_name": {
+        "column": "A3",
+        "value": "Yichi Chen",
+        "always_apply": true
+      },
+      "employee_number": {
+        "column": "G3",
+        "value": "159259",
+        "always_apply": true
+      }
+    },
+    "calculated_fields": {
+      "total_amount": {
+        "column": "Q",
+        "calculation": "SUM(I7,K7,M7,O7) + mobile_phone_amount",
+        "when_apply": "always for each row"
+      },
+      "row_total": {
+        "column": "Q",
+        "calculation": "I7+J7+K7+L7+M7+N7+O7+P7+H7",
+        "when_apply": "always for each row"
+      }
+    },
+    "sequential_fields": {
+      "receipt_number": {
+        "column": "F",
+        "pattern": "B{index}",
+        "start_index": 1
+      }
+    },
+    "default_values_by_type": {
+      "transportation": {
+        "customer_name": "Technical visit",
+        "transport_mode": "Taxi(DiDi)",
+        "amount_column": "I",
+        "vat_column": "J"
+      },
+      "meals": {
+        "customer_name": "Technical visit",
+        "transport_mode": "",
+        "amount_column": "K",
+        "vat_column": "L"
+      },
+      "mobile": {
+        "customer_name": "Mobile Phone",
+        "transport_mode": "",
+        "amount_column": "H",
+        "vat_column": ""
+      }
+    }
+  },
+  "user_prompt_rules": {
+    "always_ask": [
+      {
+        "field": "description",
+        "reason": "needs business context for trip purposes",
+        "column": "G",
+        "prompt_text": "Please provide description/reason for this expense (e.g., T9-GeoP, Business Entertainment - customer name)"
+      },
+      {
+        "field": "customer_name",
+        "reason": "needs business context for visit purpose",
+        "column": "D",
+        "prompt_text": "Please specify customer/visit purpose (e.g., Technical visit, Business Entertainment)"
+      }
+    ],
+    "ask_if_missing": [
+      {
+        "field": "from_date",
+        "column": "A",
+        "when": "date not found in PDF or ambiguous",
+        "prompt_text": "Please specify the start date for this expense (YYYY-MM-DD format)"
+      },
+      {
+        "field": "to_date",
+        "column": "B",
+        "when": "date not found in PDF or ambiguous",
+        "prompt_text": "Please specify the end date for this expense (DD/MM/YYYY format)"
+      }
+    ],
+    "ask_if_unclear": [
+      {
+        "field": "expense_category",
+        "column": "multiple",
+        "when": "cannot determine if transportation, meal, or other",
+        "prompt_text": "Please categorize this expense: Transportation, Meal, Mobile, or Other?"
+      }
+    ]
+  },
+  "validation_rules": {
+    "required_for_completion": [
+      "receipt_number",
+      "from_date",
+      "to_date",
+      "project_code",
+      "customer_name",
+      "description",
+      "total_amount"
+    ],
+    "quality_checks": [
+      "dates must be valid",
+      "amounts must sum correctly",
+      "receipt numbers must be sequential",
+      "VAT rates must match expense type"
+    ],
+    "error_handling": "highlight incomplete rows in red, show validation errors before submission, require user confirmation for ambiguous data"
+  },
+  "metadata": {
+    "samples_analyzed": 2,
+    "pdfs_analyzed": 12,
+    "excel_sheets_analyzed": 2,
+    "training_type": "comprehensive"
+  },
+  "excel_structure": {
+    "target_sheet": "Sheet1",
+    "header_row": 5,
+    "data_start_row": 7,
+    "column_mapping": {
+      "receipt_number": "F",
+      "date": "A",
+      "vendor": "E",
+      "description": "G",
+      "amount": "J",
+      "category": "D",
+      "invoice_number": null,
+      "currency": null
+    },
+    "special_formatting": "Column J (Business Transp.) contains pre-tax amount, Column K contains Input VAT amount. Column M (Business Meal) contains total amount including tax. Date columns A and B use mixed formats (YYYY-MM-DD HH:MM:SS and DD/MM/YYYY). Bill numbers in column F follow B1, B2, B3... pattern.",
+    "consistent_patterns": "All samples use the same column structure. Row 5 contains headers, row 6 contains sub-headers, actual data starts at row 7. Column F (Bill No.) consistently maps to PDF prefixes (B1, B2, B3). Column E (Mode Transport) distinguishes between Taxi(DiDi) and empty for meals. Column J contains transportation amounts (pre-tax), Column M contains meal amounts (total including tax)."
+  },
+  "didi_matching": {
+    "matching_rules": {
+      "how_to_match": "Invoices and travel details share the same bill number prefix (B1, B2, etc.) in filename",
+      "invoice_filename_pattern": "B{bill_number}-滴滴电子发票{optional_suffix}.pdf",
+      "travel_filename_pattern": "B{bill_number}-滴滴出行行程报销单{optional_suffix}.pdf",
+      "identifier": "bill_number_prefix_in_filename",
+      "additional_confirmation": "Total amounts match between invoice (价税合计) and travel details (合计金额)"
+    },
+    "data_sources": {
+      "invoice_provides": [
+        "amount_excluding_vat",
+        "vat_amount",
+        "total_amount",
+        "invoice_number",
+        "invoice_date",
+        "seller_info",
+        "buyer_info",
+        "tax_rates"
+      ],
+      "travel_details_provides": [
+        "trip_dates_range",
+        "individual_trip_locations",
+        "trip_count",
+        "route_details",
+        "trip_times",
+        "mileage",
+        "individual_trip_amounts",
+        "passenger_phone",
+        "application_date"
+      ]
+    },
+    "excel_mapping": {
+      "from_invoice": {
+        "business_transport_amount": "合 计 amount (before tax) from invoice",
+        "business_transport_vat": "税 额 from invoice",
+        "invoice_number": "发票号码 from invoice",
+        "date": "开票日期 from invoice"
+      },
+      "from_travel_details": {
+        "description": "combined trip details including: number of trips, date range, routes (起点 to 终点), times, and total amount",
+        "from_date": "行程起止日期 start date from travel receipt",
+        "to_date": "行程起止日期 end date from travel receipt"
+      }
+    },
+    "key_observations": {
+      "amount_consistency": "Invoice total (价税合计) always matches travel details total (合计金额)",
+      "date_relationship": "Invoice date is typically later than trip dates, representing when the receipt was generated",
+      "trip_aggregation": "Multiple trips are aggregated into single invoices covering date ranges",
+      "location_format": "Travel details provide specific addresses with district|location format"
+    },
+    "confidence": "high"
+  },
+  "transportation_matching": {
+    "description_format": {
+      "description_format": {
+        "structure": "Each trip is listed on a separate line with location pairs showing movement from origin to destination",
+        "trip_format": "LocationA-LocationB (hyphen-separated pairs showing movement from first location to second location)",
+        "includes": [
+          "origin location",
+          "destination location",
+          "company/place abbreviations (T9, NIO, GeoP, etc.)",
+          "specific landmarks (airports, universities, restaurants, companies)"
+        ],
+        "separator": "Newline (each trip on its own line)",
+        "language": "Mixed (primarily English with some Chinese place names like 'Puhua', 'Qinghua university')"
+      },
+      "example_good": "T9-Autolink\nAutolink-Home\nT9-Pigent\nPigent-Puhua\nPuhua-Home",
+      "example_bad": "T9 to Autolink then to Home and Pigent to Puhua (should use separate lines and hyphen format)",
+      "rules": [
+        "Rule 1: Each trip must be listed on a separate line",
+        "Rule 2: Use hyphen format: Origin-Destination (no arrows or 'to')",
+        "Rule 3: Use consistent abbreviations for common locations (T9, Home, GeoP, etc.)",
+        "Rule 4: Include all individual trip segments separately",
+        "Rule 5: Use English for most descriptions but preserve local Chinese names when appropriate",
+        "Rule 6: No dates or times included in trip descriptions (those are in separate date range columns)",
+        "Rule 7: Maintain consistent capitalization (mostly title case for locations)"
+      ]
+    }
+  }
+}
