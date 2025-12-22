@@ -3,9 +3,10 @@ import json
 import re
 import traceback
 from pathlib import Path
-from typing import List, Dict, Optional, Set, Tuple
+from typing import List, Dict, Optional
 from .pdf_extractor import PDFExtractor
 from .deepseek_api import DeepSeekAPI
+from .qwen_api import QwenAPI
 from .deepseek_service import DeepSeekService
 from .config_loader import Config
 from .file_renamer import FileRenamer
@@ -40,31 +41,88 @@ class ExpenseProcessor:
         log_file = config.get('api_log_file', 'logs/deepseek_api_calls.jsonl')
         self.api_monitor = APIMonitor(log_file=log_file)
         
-        # Initialize DeepSeek API and Service if configured
-        self.deepseek_api = None
-        self.deepseek_service = None
-        if config.get('use_deepseek') and hasattr(config, 'deepseek_api_key') and config.deepseek_api_key:
-            self.deepseek_api = DeepSeekAPI(
-                api_key=config.deepseek_api_key,
-                model=config.get('deepseek_model', 'deepseek-chat'),
-                api_url=config.get('deepseek_api_url', 'https://api.deepseek.com/v1/chat/completions'),
-                monitor=self.api_monitor  # Pass monitor to track API calls
-            )
-            # Initialize service layer with optional caching
-            enable_cache = config.get('deepseek_cache', False)
-            self.deepseek_service = DeepSeekService(self.deepseek_api, enable_cache=enable_cache)
+        # Initialize LLM API (DeepSeek or Qwen) and Service
+        self.llm_api = None  # Unified API instance (DeepSeek or Qwen)
+        self.deepseek_api = None  # Keep for backward compatibility
+        self.qwen_api = None
+        self.llm_service = None  # Unified service instance
+        self.deepseek_service = None  # Keep for backward compatibility
         
-        # Initialize file renamer if DeepSeek is available
+        # Determine which API to use based on config
+        prefer_qwen = config.get('prefer_qwen', False)
+        use_qwen = config.get('use_qwen', False)
+        use_deepseek = config.get('use_deepseek', True)
+        
+        # Check for API keys
+        deepseek_key = getattr(config, 'deepseek_api_key', '') if hasattr(config, 'deepseek_api_key') else ''
+        qwen_key = getattr(config, 'qwen_api_key', '') if hasattr(config, 'qwen_api_key') else ''
+        
+        # Initialize Qwen API if preferred or as fallback
+        if (prefer_qwen or use_qwen) and qwen_key:
+            try:
+                model_fallbacks = config.get('qwen_model_fallbacks', None)
+                self.qwen_api = QwenAPI(
+                    api_key=qwen_key,
+                    model=config.get('qwen_model', 'qwen-plus'),
+                    api_url=config.get('qwen_api_url', 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'),
+                    monitor=self.api_monitor,
+                    model_fallbacks=model_fallbacks
+                )
+                self.llm_api = self.qwen_api
+                enable_cache = config.get('qwen_cache', False)
+                self.llm_service = DeepSeekService(self.qwen_api, enable_cache=enable_cache)
+                self.deepseek_service = self.llm_service  # For backward compatibility
+                print("Using Qwen API (Alibaba Cloud DashScope)")
+            except Exception as e:
+                print(f"Warning: Failed to initialize Qwen API: {e}")
+                self.qwen_api = None
+        
+        # Initialize DeepSeek API if not using Qwen or as primary
+        if not self.llm_api and use_deepseek and deepseek_key:
+            try:
+                model_fallbacks = config.get('deepseek_model_fallbacks', None)
+                self.deepseek_api = DeepSeekAPI(
+                    api_key=deepseek_key,
+                    model=config.get('deepseek_model', 'deepseek-chat'),
+                    api_url=config.get('deepseek_api_url', 'https://api.deepseek.com/v1/chat/completions'),
+                    monitor=self.api_monitor,
+                    model_fallbacks=model_fallbacks
+                )
+                self.llm_api = self.deepseek_api
+                enable_cache = config.get('deepseek_cache', False)
+                self.llm_service = DeepSeekService(self.deepseek_api, enable_cache=enable_cache)
+                self.deepseek_service = self.llm_service  # For backward compatibility
+                print("Using DeepSeek API")
+            except Exception as e:
+                print(f"Warning: Failed to initialize DeepSeek API: {e}")
+                self.deepseek_api = None
+        
+        # Initialize Qwen as fallback if DeepSeek is primary but Qwen is available
+        if self.llm_api and not self.qwen_api and use_qwen and qwen_key:
+            try:
+                model_fallbacks = config.get('qwen_model_fallbacks', None)
+                self.qwen_api = QwenAPI(
+                    api_key=qwen_key,
+                    model=config.get('qwen_model', 'qwen-plus'),
+                    api_url=config.get('qwen_api_url', 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'),
+                    monitor=self.api_monitor,
+                    model_fallbacks=model_fallbacks
+                )
+                print("Qwen API initialized as fallback")
+            except Exception as e:
+                print(f"Warning: Failed to initialize Qwen API as fallback: {e}")
+                self.qwen_api = None
+        
+        # Initialize file renamer if LLM API is available
         self.file_renamer = None
-        if self.deepseek_api:
-            self.file_renamer = FileRenamer(self.deepseek_api, config)
+        if self.llm_api:
+            self.file_renamer = FileRenamer(self.llm_api, config)
         
         # Initialize Transportation matcher for ALL transportation expenses (DiDi and others)
         # All transportation expenses use the same processing with LocationA-LocationB description format
-        # Note: TransportationMatcher uses self.deepseek_api which already has the monitor attached
         self.transportation_matcher = None
-        if self.deepseek_api:
-            self.transportation_matcher = TransportationMatcher(self.deepseek_api)
+        if self.llm_api:
+            self.transportation_matcher = TransportationMatcher(self.llm_api)
             # Load learned matching knowledge
             try:
                 kb = ExcelKnowledgeBase()
@@ -82,364 +140,6 @@ class ExpenseProcessor:
             'mobile': MobileParser(),
             'generic': GenericParser()
         }
-    
-    def _extract_duplicate_key_fields(self, pdf_path: str) -> Optional[Dict]:
-        """
-        Extract key identifying fields from PDF using DeepSeek for duplicate detection
-        
-        Args:
-            pdf_path: Path to PDF file
-            
-        Returns:
-            Dictionary with key identifying fields (vendor, amount, date, invoice_number) or None if extraction fails
-        """
-        try:
-            # Extract text
-            pdf_text = self.pdf_extractor.extract_text(pdf_path)
-            if not pdf_text or len(pdf_text.strip()) < 10:
-                return None
-            
-            filename = Path(pdf_path).name
-            
-            # Use DeepSeek to extract key identifying fields
-            if self.deepseek_service:
-                # Quick extraction focused on duplicate detection fields
-                prompt = f"""Analyze this receipt/invoice PDF and extract ONLY the key identifying fields to detect duplicates.
-These fields uniquely identify if two receipts are the same document (even if filenames differ).
-
-PDF filename: {filename}
-PDF text (first 3000 characters):
-{pdf_text[:3000]}
-
-Extract and return JSON with these fields:
-{{
-  "vendor": "vendor/merchant name (normalized)",
-  "amount": numeric_amount_value,
-  "date": "YYYY-MM-DD",
-  "invoice_number": "invoice/receipt number if available, else null",
-  "description": "brief description (first 50 chars)"
-}}
-
-IMPORTANT:
-- vendor: Normalize to English if possible (e.g., "滴滴出行" -> "DiDi")
-- amount: Extract the TOTAL amount as a numeric value (not text)
-- date: Use YYYY-MM-DD format
-- invoice_number: Extract if visible, use null if not found
-- description: Brief description to help distinguish similar receipts
-
-Return ONLY valid JSON, no additional text:"""
-                
-                try:
-                    response = self.deepseek_api._make_request(prompt, max_tokens=500)
-                    if response and 'choices' in response:
-                        content = response['choices'][0]['message']['content'].strip()
-                        # Clean JSON
-                        if content.startswith('```json'):
-                            content = content[7:]
-                        if content.startswith('```'):
-                            content = content[3:]
-                        if content.endswith('```'):
-                            content = content[:-3]
-                        content = content.strip()
-                        
-                        import json
-                        fields = json.loads(content)
-                        
-                        # Validate and normalize
-                        result = {
-                            'vendor': str(fields.get('vendor', '')).strip().lower() if fields.get('vendor') else None,
-                            'amount': float(fields.get('amount', 0)) if fields.get('amount') else None,
-                            'date': str(fields.get('date', '')).strip() if fields.get('date') else None,
-                            'invoice_number': str(fields.get('invoice_number', '')).strip() if fields.get('invoice_number') else None,
-                            'description': str(fields.get('description', '')).strip()[:50] if fields.get('description') else None
-                        }
-                        
-                        # Must have at least vendor+amount+date to be useful for duplicate detection
-                        if result['vendor'] and result['amount'] and result['date']:
-                            return result
-                except Exception as e:
-                    # Fallback to rule-based extraction if DeepSeek fails
-                    pass
-            
-            # Fallback: Use rule-based parser for key fields
-            parser = self._select_parser(filename)
-            expense_data = parser.parse(pdf_text[:2000], filename)
-            
-            if expense_data:
-                return {
-                    'vendor': str(expense_data.get('vendor', '')).strip().lower() if expense_data.get('vendor') else None,
-                    'amount': float(expense_data.get('amount', 0)) if expense_data.get('amount') else None,
-                    'date': str(expense_data.get('date', '')).strip() if expense_data.get('date') else None,
-                    'invoice_number': str(expense_data.get('invoice_number', '')).strip() if expense_data.get('invoice_number') else None,
-                    'description': str(expense_data.get('description', '')).strip()[:50] if expense_data.get('description') else None
-                }
-            
-            return None
-        except Exception as e:
-            return None
-    
-    def _are_same_expense(self, fields1: Dict, fields2: Dict, threshold: float = 0.01) -> bool:
-        """
-        Determine if two expense records represent the same receipt/invoice
-        
-        Args:
-            fields1: Key identifying fields from first PDF
-            fields2: Key identifying fields from second PDF
-            threshold: Amount difference threshold (default 0.01 for rounding differences)
-            
-        Returns:
-            True if they appear to be the same expense
-        """
-        # Must have at least vendor, amount, and date to compare
-        if not fields1.get('vendor') or not fields2.get('vendor'):
-            return False
-        if not fields1.get('amount') or not fields2.get('amount'):
-            return False
-        if not fields1.get('date') or not fields2.get('date'):
-            return False
-        
-        # Compare vendor (normalized, case-insensitive)
-        vendor1 = fields1['vendor'].lower().strip()
-        vendor2 = fields2['vendor'].lower().strip()
-        if vendor1 != vendor2:
-            return False
-        
-        # Compare date (exact match required)
-        if fields1['date'] != fields2['date']:
-            return False
-        
-        # Compare amount (allow small difference for rounding)
-        amount_diff = abs(float(fields1['amount']) - float(fields2['amount']))
-        if amount_diff > threshold:
-            return False
-        
-        # If invoice numbers are available, they must match
-        inv1 = fields1.get('invoice_number')
-        inv2 = fields2.get('invoice_number')
-        if inv1 and inv2:
-            if inv1.strip().lower() != inv2.strip().lower():
-                return False
-        
-        # All key fields match - likely the same expense
-        return True
-    
-    def detect_duplicates(self, pdf_files: List[str], delete_duplicates: bool = False) -> Tuple[List[str], Dict[str, List[str]], Dict[str, Dict]]:
-        """
-        Detect duplicate files using DeepSeek-based semantic comparison of expense data
-        Also extracts and caches full expense data for reuse
-        
-        Args:
-            pdf_files: List of PDF file paths
-            
-        Returns:
-            Tuple of (unique_files, duplicates_map, extracted_data_cache) where:
-            - unique_files: List of file paths to process (one per unique expense)
-            - duplicates_map: Dictionary mapping expense key to list of files with that expense
-            - extracted_data_cache: Dictionary mapping file_path -> extracted expense data (for reuse)
-        """
-        print("Checking for duplicate files using DeepSeek-based content analysis...")
-        
-        if not self.deepseek_service and not self.pdf_extractor:
-            print("  Warning: DeepSeek API not available, cannot perform robust duplicate detection")
-            print("  Processing all files (may result in duplicate expenses)")
-            return pdf_files, {}, {}
-        
-        # Extract key identifying fields from each PDF
-        # OPTIMIZATION: Also extract full expense data to avoid re-extraction later
-        file_fields: Dict[str, Optional[Dict]] = {}  # file_path -> extracted_fields
-        extracted_data_cache: Dict[str, Dict] = {}  # file_path -> full extracted expense data
-        
-        # Normalize all paths to absolute for consistent cache keys
-        pdf_files_normalized = [str(Path(p).resolve()) for p in pdf_files]
-        
-        print(f"  Extracting expense data from {len(pdf_files)} files (will reuse for duplicate detection and main processing)...")
-        for pdf_path in pdf_files_normalized:
-            try:
-                # OPTIMIZATION: Extract full expense data once, extract key fields from it
-                # This avoids making two separate API calls per file
-                if self.deepseek_service:
-                    pdf_text = self.pdf_extractor.extract_text(pdf_path)
-                    filename = Path(pdf_path).name
-                    
-                    # Extract full expense data
-                    kb = ExcelKnowledgeBase()
-                    knowledge = kb.load_knowledge()
-                    full_expense_data = self.deepseek_service.smart_extract_with_context(
-                        pdf_text=pdf_text,
-                        filename=filename,
-                        knowledge_base=knowledge,
-                        previous_expenses=None
-                    )
-                    
-                    if full_expense_data:
-                        # Cache full data for reuse
-                        extracted_data_cache[pdf_path] = full_expense_data
-                        
-                        # Extract key fields from full data for duplicate detection
-                        fields = {
-                            'vendor': str(full_expense_data.get('vendor', '')).strip().lower() if full_expense_data.get('vendor') else None,
-                            'amount': float(full_expense_data.get('amount', 0)) if full_expense_data.get('amount') else None,
-                            'date': str(full_expense_data.get('date', '')).strip() if full_expense_data.get('date') else None,
-                            'invoice_number': str(full_expense_data.get('invoice_number', '')).strip() if full_expense_data.get('invoice_number') else None,
-                            'description': str(full_expense_data.get('description', '')).strip()[:50] if full_expense_data.get('description') else None
-                        }
-                        file_fields[pdf_path] = fields if (fields['vendor'] and fields['amount'] and fields['date']) else None
-                        
-                        if file_fields[pdf_path]:
-                            print(f"    {Path(pdf_path).name}: vendor={fields.get('vendor')}, amount={fields.get('amount')}, date={fields.get('date')} [full data cached]")
-                        else:
-                            print(f"    {Path(pdf_path).name}: extracted but missing key fields")
-                    else:
-                        # Fallback to key fields only if full extraction fails
-                        fields = self._extract_duplicate_key_fields(pdf_path)
-                        file_fields[pdf_path] = fields
-                        if fields:
-                            print(f"    {Path(pdf_path).name}: vendor={fields.get('vendor')}, amount={fields.get('amount')}, date={fields.get('date')} [key fields only]")
-                else:
-                    # No DeepSeek, use key fields only
-                    fields = self._extract_duplicate_key_fields(pdf_path)
-                    file_fields[pdf_path] = fields
-                    if fields:
-                        print(f"    {Path(pdf_path).name}: vendor={fields.get('vendor')}, amount={fields.get('amount')}, date={fields.get('date')}")
-            except Exception as e:
-                print(f"    Warning: Could not extract fields from {Path(pdf_path).name}: {e}")
-                file_fields[pdf_path] = None
-        
-        # Group files by matching expense data
-        expense_groups: Dict[str, List[str]] = {}  # expense_key -> list of file paths
-        duplicates_map: Dict[str, List[str]] = {}  # expense_key -> list of duplicate files
-        
-        for pdf_path, fields in file_fields.items():
-            if not fields:
-                # Can't determine if duplicate, treat as unique
-                expense_key = f"unique_{pdf_path}"
-                expense_groups.setdefault(expense_key, []).append(pdf_path)
-                continue
-            
-            # Try to match with existing expense groups
-            matched = False
-            for expense_key, existing_files in expense_groups.items():
-                # Compare with first file in group (representative)
-                representative_path = existing_files[0]
-                representative_fields = file_fields.get(representative_path)
-                
-                if representative_fields and self._are_same_expense(fields, representative_fields):
-                    # Same expense - add to group
-                    expense_groups[expense_key].append(pdf_path)
-                    matched = True
-                    break
-            
-            if not matched:
-                # New expense - create new group
-                expense_key = f"{fields.get('vendor', 'unknown')}_{fields.get('amount', 0)}_{fields.get('date', 'unknown')}"
-                expense_groups[expense_key] = [pdf_path]
-        
-        # Identify duplicates and select primary files
-        # IMPORTANT: Exclude invoice-travel pairs from duplicate detection
-        unique_files = []
-        duplicates_found = False
-        potential_pairs = []  # Track potential invoice-travel pairs to exclude from duplicates
-        
-        for expense_key, files in expense_groups.items():
-            if len(files) > 1:
-                # Check if these might be invoice-travel pairs (same vendor, amount, date, but different file types)
-                # For transportation expenses, invoice and travel details often have same vendor/amount/date
-                rep_fields = file_fields.get(files[0], {})
-                vendor = rep_fields.get('vendor', '').lower()
-                
-                # Check if this is a transportation vendor
-                is_transportation = any(keyword in vendor for keyword in ['didi', '滴滴', 'yuedao', '悦道', 'transport', 'taxi'])
-                
-                if is_transportation and len(files) == 2:
-                    # This might be an invoice-travel pair, check file types
-                    file_types = []
-                    for f in files:
-                        try:
-                            text = self.pdf_extractor.extract_text(str(f))[:1000].lower()
-                            # Check for invoice indicators
-                            has_invoice = '发票号码' in text or '发票代码' in text or '电子发票' in text
-                            # Check for travel indicators
-                            has_travel = '行程' in text and ('起点' in text or '终点' in text or '上车时间' in text)
-                            
-                            if has_invoice and not has_travel:
-                                file_types.append(('invoice', f))
-                            elif has_travel and not has_invoice:
-                                file_types.append(('travel', f))
-                            else:
-                                file_types.append(('unknown', f))
-                        except:
-                            file_types.append(('unknown', f))
-                    
-                    # If we have one invoice and one travel, it's a pair, not a duplicate
-                    invoice_files = [f for t, f in file_types if t == 'invoice']
-                    travel_files = [f for t, f in file_types if t == 'travel']
-                    
-                    if len(invoice_files) == 1 and len(travel_files) == 1:
-                        # This is an invoice-travel pair, not a duplicate - exclude from duplicates
-                        potential_pairs.append((invoice_files[0], travel_files[0]))
-                        print(f"  INVOICE-TRAVEL PAIR (not duplicate): {rep_fields.get('vendor', 'Unknown')} - {rep_fields.get('amount', 0)} - {rep_fields.get('date', 'Unknown')}")
-                        print(f"    Invoice: {Path(invoice_files[0]).name}")
-                        print(f"    Travel: {Path(travel_files[0]).name}")
-                        # Add both files to unique_files - they'll be matched later
-                        unique_files.extend(files)
-                        continue
-                
-                # True duplicate expense detected (not an invoice-travel pair)
-                duplicates_found = True
-                # Prefer file with shorter name or first in list
-                files_sorted = sorted(files, key=lambda f: (len(Path(f).name), f))
-                primary_file = files_sorted[0]
-                duplicate_files = files_sorted[1:]
-                
-                # Use normalized path for consistency
-                unique_files.append(primary_file)
-                duplicates_map[expense_key] = files
-                
-                # Get representative fields for display
-                rep_fields = file_fields.get(primary_file, {})
-                print(f"  DUPLICATE DETECTED: {len(files)} files represent the same expense")
-                print(f"    Expense: {rep_fields.get('vendor', 'Unknown')} - {rep_fields.get('amount', 0)} - {rep_fields.get('date', 'Unknown')}")
-                print(f"    Primary file: {Path(primary_file).name}")
-                print(f"    Duplicate files:")
-                for dup_file in duplicate_files:
-                    print(f"      - {Path(dup_file).name}")
-                    # Delete duplicate file if requested
-                    if delete_duplicates:
-                        try:
-                            dup_path = Path(dup_file)
-                            if dup_path.exists():
-                                dup_path.unlink()
-                                print(f"      Deleted duplicate file: {Path(dup_file).name}")
-                            else:
-                                print(f"      Warning: Duplicate file not found (may have been deleted): {Path(dup_file).name}")
-                        except Exception as e:
-                            print(f"      Warning: Could not delete duplicate file {Path(dup_file).name}: {e}")
-            else:
-                # Unique expense - use normalized path
-                unique_files.append(files[0])
-        
-        if not duplicates_found:
-            print("  No duplicate expenses found (all files represent unique expenses)")
-        else:
-            print(f"  Filtered {len(pdf_files)} files down to {len(unique_files)} unique expenses")
-        
-        # Return cache of extracted data for reuse (only for unique files)
-        # Normalize unique file paths to match cache keys
-        cached_data_for_unique = {}
-        for unique_file in unique_files:
-            unique_file_normalized = str(Path(unique_file).resolve())
-            # Find matching cache key (handle path variations)
-            cache_key = None
-            for cached_path in extracted_data_cache.keys():
-                if str(Path(cached_path).resolve()) == unique_file_normalized:
-                    cache_key = cached_path
-                    break
-            if cache_key and cache_key in extracted_data_cache:
-                cached_data_for_unique[unique_file] = extracted_data_cache[cache_key]
-        
-        print(f"  Cached full expense data for {len(cached_data_for_unique)}/{len(unique_files)} unique files (will skip re-extraction)")
-        
-        return unique_files, duplicates_map, cached_data_for_unique
     
     def rename_files_in_directory(self, directory: str) -> Dict[str, str]:
         """
@@ -484,7 +184,7 @@ Return ONLY valid JSON, no additional text:"""
         
         return renamed_files
     
-    def process_directory(self, directory: str, rename_files: bool = False) -> List[Dict]:
+    def process_directory(self, directory: str, rename_files: bool = False, progress_callback=None) -> List[Dict]:
         """
         Process all PDFs in a directory - extracts data only, no renaming
         Renaming happens after Excel is filled, using Excel data
@@ -492,6 +192,7 @@ Return ONLY valid JSON, no additional text:"""
         Args:
             directory: Directory containing PDF files
             rename_files: Ignored - renaming happens after Excel filling
+            progress_callback: Optional callback function(current, total, filename) for progress updates
             
         Returns:
             List of parsed expense dictionaries with _source_files tracking original PDF paths
@@ -507,41 +208,6 @@ Return ONLY valid JSON, no additional text:"""
         print(f"Found {len(pdf_files)} PDF files to process...")
         if rename_files:
             print("File renaming is enabled - files will be renamed based on extracted content")
-        
-        # Detect and remove duplicate files (same content, different filenames)
-        # OPTIMIZATION: Also get cached extracted data to avoid re-extraction
-        # Always delete duplicates to clean up the directory (they're truly duplicate files)
-        unique_pdf_files, duplicates_map, extracted_data_cache = self.detect_duplicates(pdf_files, delete_duplicates=True)
-        if len(unique_pdf_files) < len(pdf_files):
-            print(f"Filtered {len(pdf_files)} files down to {len(unique_pdf_files)} unique expenses")
-            # Normalize all unique file paths for consistent processing
-            pdf_files = unique_pdf_files
-        else:
-            print(f"All {len(pdf_files)} files are unique")
-        
-        # Store cache for reuse in processing
-        self._extracted_data_cache = extracted_data_cache
-        
-        # Create a set of normalized duplicate file paths for quick lookup
-        # IMPORTANT: Only add files that are NOT the primary file
-        # For each duplicate group, the first file (index 0) is the primary, rest are duplicates
-        duplicate_files_set = set()
-        primary_files_set = set()  # Track primary files to ensure they're not skipped
-        for expense_key, dup_files in duplicates_map.items():
-            if len(dup_files) > 1:
-                # Sort to match the logic used when selecting primary
-                files_sorted = sorted(dup_files, key=lambda f: (len(Path(f).name), f))
-                primary_file = files_sorted[0]
-                duplicate_files = files_sorted[1:]
-                
-                # Add primary file to set to ensure it's NOT skipped
-                primary_files_set.add(str(Path(primary_file).resolve()))
-                primary_files_set.add(primary_file)  # Also add original path
-                
-                # Only add duplicate files (not primary) to skip set
-                for dup_file in duplicate_files:
-                    duplicate_files_set.add(str(Path(dup_file).resolve()))
-                    duplicate_files_set.add(dup_file)  # Also add original path
         
         # Sort files by category BEFORE processing to ensure correct order
         # Quick category detection from filename or content
@@ -570,8 +236,7 @@ Return ONLY valid JSON, no additional text:"""
         processed_pdfs = set()  # Track which PDFs we've already processed
         
         if self.transportation_matcher:
-            # OPTIMIZATION: Pass extracted data cache to avoid re-extraction
-            transport_pairs = self.transportation_matcher.match_transportation_pairs(pdf_files, extracted_data_cache)
+            transport_pairs = self.transportation_matcher.match_transportation_pairs(pdf_files)
             if transport_pairs:
                 print(f"Found {len(transport_pairs)} transportation invoice-travel pairs to combine")
                 for pair_key, (inv_path, trav_path) in transport_pairs.items():
@@ -581,21 +246,14 @@ Return ONLY valid JSON, no additional text:"""
                 print("  No transportation pairs detected (files may not match expected patterns)")
         
         observed_addresses = []
+        # Track progress: count unique expenses (pairs count as 1 expense, single files count as 1 expense)
+        # Each pair uses 2 files but creates 1 expense, so: total = total_files - pairs_count
+        total_expenses = len(pdf_files) - len(transport_pairs) if transport_pairs else len(pdf_files)
+        current_expense = 0
+        
         for pdf_path in pdf_files:
-            # Skip if this is a duplicate file (not the primary one)
-            pdf_path_normalized = str(Path(pdf_path).resolve())
-            
-            # Check if this is a primary file (should NOT be skipped)
-            if pdf_path_normalized in primary_files_set or str(pdf_path) in primary_files_set:
-                # This is a primary file, process it
-                pass
-            elif pdf_path_normalized in duplicate_files_set or str(pdf_path) in duplicate_files_set:
-                # This is a duplicate file (not primary), skip it
-                print(f"Skipping duplicate file: {Path(pdf_path).name}")
-                continue
-            
-            # Skip if already processed as part of a transportation pair (normalize path for check)
-            if pdf_path_normalized in processed_pdfs or str(pdf_path) in processed_pdfs:
+            # Skip if already processed as part of a transportation pair
+            if str(pdf_path) in processed_pdfs:
                 continue
             
             # Check if this PDF is part of a transportation pair
@@ -620,30 +278,17 @@ Return ONLY valid JSON, no additional text:"""
                 invoice_path, travel_path = transport_pairs[pair_key]
                 
                 if invoice_path and travel_path:
+                    # Update progress for pair
+                    current_expense += 1
+                    if progress_callback:
+                        pair_name = f"{Path(invoice_path).name} + {Path(travel_path).name}"
+                        progress_callback(current_expense, total_expenses, pair_name)
+                    
                     try:
-                        # OPTIMIZATION: Check cache first to avoid re-extraction
-                        # Normalize paths for cache lookup
-                        invoice_path_normalized = str(Path(invoice_path).resolve())
-                        travel_path_normalized = str(Path(travel_path).resolve())
-                        
-                        invoice_cache_key = None
-                        travel_cache_key = None
-                        
-                        for cached_path in self._extracted_data_cache.keys():
-                            if str(Path(cached_path).resolve()) == invoice_path_normalized:
-                                invoice_cache_key = cached_path
-                            if str(Path(cached_path).resolve()) == travel_path_normalized:
-                                travel_cache_key = cached_path
-                        
-                        if invoice_cache_key and invoice_cache_key in self._extracted_data_cache:
-                            invoice_data = self._extracted_data_cache[invoice_cache_key]
-                        else:
-                            invoice_data = self.process_pdf(invoice_path, rename_file=False)
-                        
-                        if travel_cache_key and travel_cache_key in self._extracted_data_cache:
-                            travel_data = self._extracted_data_cache[travel_cache_key]
-                        else:
-                            travel_data = self.process_pdf(travel_path, rename_file=False)
+                        # Process invoice
+                        invoice_data = self.process_pdf(invoice_path, rename_file=False)
+                        # Process travel details
+                        travel_data = self.process_pdf(travel_path, rename_file=False)
                         
                         # Extract raw travel text efficiently for description formatting
                         # Extract more text to ensure all trips are captured
@@ -691,10 +336,7 @@ Return ONLY valid JSON, no additional text:"""
                             }
                             
                             expenses.append(combined)
-                            # Normalize paths when adding to processed set
-                            processed_pdfs.add(str(Path(invoice_path).resolve()))
-                            processed_pdfs.add(str(Path(travel_path).resolve()))
-                            processed_pdfs.add(str(invoice_path))  # Also add original for compatibility
+                            processed_pdfs.add(str(invoice_path))
                             processed_pdfs.add(str(travel_path))
                             
                             print(f"OK Processed transportation pair: {Path(invoice_path).name} + {Path(travel_path).name} -> Combined into 1 expense")
@@ -703,12 +345,10 @@ Return ONLY valid JSON, no additional text:"""
                             if invoice_data:
                                 invoice_data = normalize_expense(invoice_data)
                                 expenses.append(invoice_data)
-                                processed_pdfs.add(str(Path(invoice_path).resolve()))
                                 processed_pdfs.add(str(invoice_path))
                             if travel_data:
                                 travel_data = normalize_expense(travel_data)
                                 expenses.append(travel_data)
-                                processed_pdfs.add(str(Path(travel_path).resolve()))
                                 processed_pdfs.add(str(travel_path))
                     except Exception as e:
                         print(f"ERROR processing transportation pair: {str(e)}")
@@ -718,30 +358,18 @@ Return ONLY valid JSON, no additional text:"""
                             if expense:
                                 expense = normalize_expense(expense)
                                 expenses.append(expense)
-                                processed_pdfs.add(pdf_path_normalized)
                                 processed_pdfs.add(str(pdf_path))
                         except Exception as e2:
                             print(f"ERROR processing {Path(pdf_path).name}: {str(e2)}")
             else:
-                # Regular processing (non-transportation pair)
+                # Regular processing (non-DiDi pair)
+                # Update progress
+                current_expense += 1
+                if progress_callback:
+                    progress_callback(current_expense, total_expenses, Path(pdf_path).name)
+                
                 try:
-                    # OPTIMIZATION: Check cache first to avoid re-extraction
-                    # Normalize path for cache lookup (handle both absolute and relative paths)
-                    pdf_path_normalized = str(Path(pdf_path).resolve())
-                    cache_key = None
-                    for cached_path in self._extracted_data_cache.keys():
-                        if str(Path(cached_path).resolve()) == pdf_path_normalized:
-                            cache_key = cached_path
-                            break
-                    
-                    if cache_key and cache_key in self._extracted_data_cache:
-                        expense = self._extracted_data_cache[cache_key]
-                        print(f"OK Processed (cached): {Path(pdf_path).name}")
-                        from_cache = True
-                    else:
-                        expense = self.process_pdf(pdf_path, rename_file=False)  # Don't rename yet, we'll do it after assigning bill number
-                        from_cache = False
-                    
+                    expense = self.process_pdf(pdf_path, rename_file=False)  # Don't rename yet, we'll do it after assigning bill number
                     if expense:
                         # Apply normalization (mask vendors, English, VAT split, addresses)
                         expense = normalize_expense(expense)
@@ -756,9 +384,7 @@ Return ONLY valid JSON, no additional text:"""
                         
                         expenses.append(expense)
                         
-                        # Only print "OK Processed" if not from cache (cache already printed its message)
-                        if not from_cache:
-                            print(f"OK Processed: {Path(pdf_path).name}")
+                        print(f"OK Processed: {Path(pdf_path).name}")
                 except Exception as e:
                     print(f"ERROR processing {Path(pdf_path).name}: {str(e)}")
         
@@ -805,95 +431,91 @@ Return ONLY valid JSON, no additional text:"""
         filename = Path(pdf_path).name
         current_pdf_path = pdf_path
         
-        # Try DeepSeek Service first if available (preferred method)
-        if self.deepseek_service:
+        # Try LLM Service first if available (preferred method - DeepSeek or Qwen)
+        if self.llm_service:
             try:
                 # Load knowledge base for context
                 kb = ExcelKnowledgeBase()
                 knowledge = kb.load_knowledge()
                 
                 # Use smart extraction with context
-                expense_data = self.deepseek_service.smart_extract_with_context(
+                expense_data = self.llm_service.smart_extract_with_context(
                     pdf_text=pdf_text,
                     filename=filename,
                     knowledge_base=knowledge,
                     previous_expenses=None  # Could pass previous expenses for pattern learning
                 )
                 
+                # Normalize response fields - map different field names to standard format
                 if expense_data:
-                    # Extract amount - try multiple field names (same logic as _extract_with_comprehensive_rules)
-                    amount_value = None
-                    if 'amount' in expense_data and expense_data['amount'] is not None:
-                        amount_value = expense_data['amount']
-                    else:
-                        # Try alternative field names
-                        for field in ['total_amount', 'amount_excluding_vat', 'total', 'price', 'sum']:
-                            val = expense_data.get(field)
-                            if val is not None:
-                                # Handle string amounts (e.g., "446.75" or "446.75 CNY")
-                                if isinstance(val, str):
-                                    # Extract numeric value from string
-                                    num_match = re.search(r'[\d.]+', val.replace(',', ''))
-                                    if num_match:
-                                        try:
-                                            amount_value = float(num_match.group())
-                                            break
-                                        except (ValueError, AttributeError):
-                                            pass
-                                elif isinstance(val, (int, float)):
-                                    amount_value = float(val)
-                                    break
+                    # Map total_amount to amount if amount is missing
+                    if 'total_amount' in expense_data and 'amount' not in expense_data:
+                        expense_data['amount'] = expense_data['total_amount']
+                    # Also check amount_excluding_vat + vat_amount if amount is missing
+                    elif 'amount_excluding_vat' in expense_data and 'amount' not in expense_data:
+                        amount_excl = expense_data.get('amount_excluding_vat', 0) or 0
+                        vat = expense_data.get('vat_amount', 0) or 0
+                        expense_data['amount'] = amount_excl + vat
+                    # Normalize date field (receipt_date -> date)
+                    if 'receipt_date' in expense_data and 'date' not in expense_data:
+                        expense_data['date'] = expense_data['receipt_date']
+                
+                if expense_data and expense_data.get('amount'):
+                    self.api_success_count += 1
                     
-                    # Normalize amount field in response
-                    if amount_value is not None:
-                        expense_data['amount'] = amount_value
-                        self.api_success_count += 1
-                        
-                        # Rename file if requested
-                        if rename_file and self.file_renamer:
-                            new_path = self.file_renamer.rename_pdf_with_deepseek(current_pdf_path, pdf_text)
-                            if new_path:
-                                current_pdf_path = new_path
-                        
-                        return expense_data
-                    else:
-                        # API returned but no amount found in any field
-                        self.api_failure_count += 1
-                        self.api_failures.append({
-                            'file': filename,
-                            'error': 'No amount extracted from response',
-                            'type': 'parsing'
-                        })
-                        # Save debug info
-                        debug_dir = Path("logs")
-                        debug_dir.mkdir(exist_ok=True)
-                        debug_file = debug_dir / f"deepseek_response_debug_{filename.replace('/', '_').replace('\\', '_')}.json"
-                        try:
-                            with open(debug_file, 'w', encoding='utf-8') as f:
-                                json.dump({
-                                    'filename': filename,
-                                    'response_fields': list(expense_data.keys()),
-                                    'amount_fields_checked': ['amount', 'total_amount', 'amount_excluding_vat', 'total', 'price', 'sum'],
-                                    'amount_field_values': {f: expense_data.get(f) for f in ['amount', 'total_amount', 'amount_excluding_vat', 'total', 'price', 'sum']},
-                                    'full_response': expense_data
-                                }, f, ensure_ascii=False, indent=2)
-                            print(f"  DEBUG: Amount extraction failed for {filename}. Response saved to {debug_file}")
-                        except Exception as debug_e:
-                            print(f"  DEBUG: Could not save debug info: {debug_e}")
+                    # Rename file if requested
+                    if rename_file and self.file_renamer:
+                        new_path = self.file_renamer.rename_pdf_with_deepseek(current_pdf_path, pdf_text)
+                        if new_path:
+                            current_pdf_path = new_path
+                    
+                    return expense_data
                 else:
-                    # No data returned from API
+                    # API returned but no amount found
                     self.api_failure_count += 1
                     self.api_failures.append({
                         'file': filename,
-                        'error': 'No response from API',
+                        'error': 'No amount extracted from response',
                         'type': 'parsing'
                     })
             except Exception as e:
-                # Fallback to old method if service fails
+                error_msg = str(e)
+                # If it's a 400 error (bad request), try simpler extraction method
+                if '400' in error_msg or 'Bad Request' in error_msg:
+                    try:
+                        # Fallback to simpler extraction without knowledge base
+                        expense_data = self.llm_service.extract_expense_with_template(
+                            pdf_text=pdf_text,
+                            filename=filename,
+                            template_name="standard"
+                        )
+                        
+                        # Normalize response fields
+                        if expense_data:
+                            if 'total_amount' in expense_data and 'amount' not in expense_data:
+                                expense_data['amount'] = expense_data['total_amount']
+                            elif 'amount_excluding_vat' in expense_data and 'amount' not in expense_data:
+                                amount_excl = expense_data.get('amount_excluding_vat', 0) or 0
+                                vat = expense_data.get('vat_amount', 0) or 0
+                                expense_data['amount'] = amount_excl + vat
+                            if 'receipt_date' in expense_data and 'date' not in expense_data:
+                                expense_data['date'] = expense_data['receipt_date']
+                        
+                        if expense_data and expense_data.get('amount'):
+                            self.api_success_count += 1
+                            if rename_file and self.file_renamer:
+                                new_path = self.file_renamer.rename_pdf_with_deepseek(current_pdf_path, pdf_text)
+                                if new_path:
+                                    current_pdf_path = new_path
+                            return expense_data
+                    except Exception as e2:
+                        # If fallback also fails, continue to next fallback method
+                        pass
+                # Continue to next fallback method
                 pass
         
-        # Fallback: Try DeepSeek API directly if available (legacy method)
-        if self.deepseek_api:
+        # Fallback: Try LLM API directly if available (legacy method)
+        if self.llm_api:
             try:
                 # Use enhanced extraction with comprehensive rules
                 expense_data = self._extract_with_comprehensive_rules(pdf_text, filename)
@@ -939,8 +561,57 @@ Return ONLY valid JSON, no additional text:"""
                 })
                 
                 # Alert the user
-                print(f"\nALERT: DeepSeek API call failed for {filename}")
+                api_name = "Qwen" if self.qwen_api and self.llm_api == self.qwen_api else "DeepSeek"
+                print(f"\nALERT: {api_name} API call failed for {filename}")
                 print(f"   Error: {error_msg}")
+                
+                # Try Qwen as fallback if DeepSeek failed and Qwen is available
+                if self.llm_api == self.deepseek_api and self.qwen_api:
+                    try:
+                        print(f"   Trying Qwen API as fallback...")
+                        # Temporarily switch to Qwen
+                        original_llm_api = self.llm_api
+                        original_llm_service = self.llm_service
+                        self.llm_api = self.qwen_api
+                        self.llm_service = DeepSeekService(self.qwen_api, enable_cache=False)
+                        
+                        # Try extraction with Qwen
+                        expense_data = self.llm_service.extract_expense_with_template(
+                            pdf_text=pdf_text,
+                            filename=filename,
+                            template_name="standard"
+                        )
+                        
+                        # Normalize response fields
+                        if expense_data:
+                            if 'total_amount' in expense_data and 'amount' not in expense_data:
+                                expense_data['amount'] = expense_data['total_amount']
+                            elif 'amount_excluding_vat' in expense_data and 'amount' not in expense_data:
+                                amount_excl = expense_data.get('amount_excluding_vat', 0) or 0
+                                vat = expense_data.get('vat_amount', 0) or 0
+                                expense_data['amount'] = amount_excl + vat
+                            if 'receipt_date' in expense_data and 'date' not in expense_data:
+                                expense_data['date'] = expense_data['receipt_date']
+                        
+                        if expense_data and expense_data.get('amount'):
+                            self.api_success_count += 1
+                            print(f"   Qwen API fallback succeeded!")
+                            # Restore original API
+                            self.llm_api = original_llm_api
+                            self.llm_service = original_llm_service
+                            return expense_data
+                        else:
+                            # Restore original API
+                            self.llm_api = original_llm_api
+                            self.llm_service = original_llm_service
+                    except Exception as qwen_error:
+                        # Restore original API
+                        if 'original_llm_api' in locals():
+                            self.llm_api = original_llm_api
+                        if 'original_llm_service' in locals():
+                            self.llm_service = original_llm_service
+                        print(f"   Qwen API fallback also failed: {qwen_error}")
+                
                 print(f"   Falling back to rule-based parser...\n")
         
         # Fallback to rule-based parser
@@ -953,7 +624,7 @@ Return ONLY valid JSON, no additional text:"""
         """Show summary of API failures at the end"""
         if self.api_failure_count > 0:
             print("\n" + "=" * 60)
-            print("DEEPSEEK API FAILURE SUMMARY")
+            print("LLM API FAILURE SUMMARY")
             print("=" * 60)
             print(f"Total API failures: {self.api_failure_count}")
             print(f"Total API successes: {self.api_success_count}")
@@ -1030,7 +701,7 @@ Extract ALL required fields according to the rules above. Return JSON with:
 Return ONLY valid JSON:"""
             
             try:
-                response = self.deepseek_api._make_request(enhanced_prompt, max_tokens=2000)
+                response = self.llm_api._make_request(enhanced_prompt, max_tokens=2000)
                 content = None
                 if response and 'choices' in response and len(response['choices']) > 0:
                     content = response['choices'][0]['message']['content'].strip()
@@ -1129,20 +800,6 @@ Return ONLY valid JSON:"""
                         f.write(f"Error Type: {type(e).__name__}\n")
                         f.write(f"Error Message: {e}\n")
                         f.write(f"\nTraceback:\n{traceback.format_exc()}\n")
-                        
-                        # Log API configuration for debugging
-                        if self.deepseek_api:
-                            f.write(f"\nAPI Configuration:\n")
-                            f.write(f"  Model: {getattr(self.deepseek_api, 'model', 'N/A')}\n")
-                            f.write(f"  API URL: {getattr(self.deepseek_api, 'api_url', 'N/A')}\n")
-                            f.write(f"  Has API Key: {bool(getattr(self.deepseek_api, 'api_key', None))}\n")
-                        
-                        # Log request details if available
-                        if 'enhanced_prompt' in locals():
-                            f.write(f"\nPrompt Length: {len(enhanced_prompt)}\n")
-                            f.write(f"Prompt Preview (first 500 chars):\n{enhanced_prompt[:500]}\n")
-                            f.write(f"\nPrompt Preview (last 500 chars):\n{enhanced_prompt[-500:]}\n")
-                        
                         if 'response' in locals() and response:
                             f.write(f"\nResponse structure: {type(response).__name__}\n")
                             f.write(f"Response keys: {list(response.keys()) if isinstance(response, dict) else str(response)[:1000]}\n")
@@ -1156,7 +813,7 @@ Return ONLY valid JSON:"""
                 pass
         
         # Fallback to standard extraction
-        return self.deepseek_api.extract_expense_info(pdf_text, filename) if self.deepseek_api else None
+        return self.llm_api.extract_expense_info(pdf_text, filename) if self.llm_api else None
     
     def _select_parser(self, filename: str):
         """

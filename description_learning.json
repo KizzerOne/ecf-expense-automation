@@ -1,0 +1,45 @@
+{
+  "transportation_description_rules": {
+    "required_elements": [
+      "Route information (Departure Location - Arrival Location)"
+    ],
+    "optional_elements": [
+      "Invoice date (if multiple trips are aggregated)",
+      "Vendor name (e.g., DiDi)",
+      "Trip purpose from notes (e.g., 'travel to suzhou')"
+    ],
+    "format_guidelines": "For invoices containing a single trip or a clear note (e.g., Example 4, 5), list the route as 'LocationA-LocationB'. For invoices aggregating multiple trips (e.g., Examples 1-3), list each route on a new line. Use the exact location names as they appear in the '出发地' (departure) and '到达地' (arrival) fields. Do not include amounts, invoice numbers, or passenger IDs.",
+    "examples": [
+      "Suzhou Station-Suzhou International Conference Hotel",
+      "Home-Shanghai Railway Station South Entrance",
+      "T9-ZF\\nZF-Home\\nHome-Holiday Inn"
+    ]
+  },
+  "meals_description_rules": {
+    "required_elements": [
+      "Service/Item name from '项目名称' field (e.g., *餐饮服务*餐费)"
+    ],
+    "optional_elements": [
+      "Client/Project reference from '备注' field in format: 'Company Name (person name)' (e.g., '上汽海外出行 (zhouxiangyu)')",
+      "Simplified English translation in parentheses (e.g., '(Catering service)')"
+    ],
+    "format_guidelines": "Extract the core service name from the '项目名称' column. If the '备注' field contains a client/project reference in the pattern 'Company Name (person name)' or 'Company Name person name' (e.g., '上汽海外出行 zhouxiangyu' or '上汽海外出行(zhouxiangyu)'), append it after a hyphen or dash. Format as 'Service Name - Company Name (person name)'. For generic meal invoices without a specific note, use just the service name. Asterisks in the service name can be kept or replaced with spaces based on user examples.",
+    "examples": [
+      "餐饮服务*餐饮服务",
+      "餐饮服务餐费 - 上汽海外出行 (zhouxiangyu)",
+      "餐饮服务 - 智元机器人 (pengsiwei)",
+      "餐饮服务 - 上汽海外出行 zhouxiangyu",
+      "Catering service",
+      "餐饮服务 (Catering service)"
+    ]
+  },
+  "general_guidelines": [
+    "Focus on extracting meaningful, human-readable details that describe the purpose or nature of the expense, not administrative invoice data.",
+    "Exclude all financial details (amounts, taxes, totals), invoice numbers, dates, company codes, and generic seller/buyer names.",
+    "For transportation, the primary data source is the trip route table ('出发地' and '到达地').",
+    "For meals and other services, the primary data source is the '项目名称' field, supplemented by the '备注' field for context.",
+    "Follow the user's formatting style: use hyphens/dashes as separators, list multiple items on new lines, and include translations or clarifications in parentheses where shown.",
+    "If the PDF content does not contain the specific fields needed for these rules (e.g., no route table for a taxi receipt), the description may default to a generic service name or require manual review."
+  ],
+  "extraction_instructions": "1. Identify expense category: Check '项目名称' or vendor context (e.g., DiDi for transport). 2. For Transport (especially DiDi): Locate the table with headers '出发地' (departure) and '到达地' (arrival). Extract all pairs, format each as 'Departure-Arrival'. If multiple, list one per line. 3. For Meals/Services: Extract text from '项目名称' (e.g., '*餐饮服务*餐费'). Clean extra asterisks if needed. Then, check '备注' for a non-administrative note. IMPORTANT: Look for the pattern 'Company Name (person name)' or 'Company Name person name' (e.g., '上汽海外出行 zhouxiangyu' or '上汽海外出行(zhouxiangyu)'). If this pattern is found, extract it and format as 'Company Name (person name)'. Append to service name as 'Service Name - Company Name (person name)'. If '备注' only contains administrative info ('收款人', '复核人', etc.), ignore it. 4. For Others (e.g., Telecom): Combine key service name from '项目名称' with specific identifiers from '备注' (e.g., account number, billing month). 5. Exclude all amounts, codes, dates, and generic fields like '开票人'."
+}

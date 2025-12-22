@@ -40,7 +40,60 @@ class ExcelWriterXls:
         self.deepseek_service = None
         if deepseek_api:
             self.deepseek_service = DeepSeekService(deepseek_api, enable_cache=False)
+        # Initialize user_prompter and auto_filler to None (will be set when knowledge is loaded)
+        self.user_prompter = None
+        self.auto_filler = None
+        self._knowledge_loaded = False  # Flag to track if knowledge has been loaded
 
+    def _ensure_knowledge_loaded(self) -> Optional[Dict]:
+        """
+        Ensure knowledge is loaded synchronously before proceeding.
+        This method blocks until knowledge loading is complete.
+        
+        Returns:
+            Loaded knowledge dictionary or None if not available
+        """
+        if self._knowledge_loaded:
+            # Knowledge already loaded, return cached knowledge
+            return self.knowledge_base.knowledge
+        
+        # Load knowledge synchronously (blocks until complete)
+        knowledge = self.knowledge_base.load_knowledge()
+        self._knowledge_loaded = True
+        
+        return knowledge
+    
+    def _initialize_from_knowledge(self, knowledge: Dict):
+        """
+        Initialize user_prompter and auto_filler from knowledge.
+        This MUST be called after knowledge is loaded and before any code uses them.
+        
+        Args:
+            knowledge: Loaded knowledge dictionary
+        """
+        # Initialize auto-filler and user prompter from knowledge
+        # This happens synchronously and blocks until complete
+        if 'auto_fill_rules' in knowledge:
+            try:
+                self.auto_filler = AutoFiller(knowledge.get('auto_fill_rules', {}))
+                print("  Auto-filler initialized from knowledge base")
+            except Exception as e:
+                print(f"  Warning: Could not initialize auto-filler: {e}")
+                self.auto_filler = None
+        else:
+            self.auto_filler = None
+        
+        if 'user_prompt_rules' in knowledge:
+            try:
+                # Use non-interactive mode by default (can be changed if needed)
+                self.user_prompter = UserPrompter(knowledge.get('user_prompt_rules', {}), non_interactive=True)
+                print("  User prompter initialized from knowledge base")
+            except Exception as e:
+                print(f"  Warning: Could not initialize user prompter: {e}")
+                self.user_prompter = None
+        else:
+            self.user_prompter = None
+    
     def _save_debug_version(self, wb, xls_full: str, stage_name: str):
         """Save a debug version of Excel file at each stage"""
         if not self.debug_output:
@@ -53,7 +106,15 @@ class ExcelWriterXls:
         except Exception as e:
             print(f"  [DEBUG] Warning: Could not save debug file for stage '{stage_name}': {e}")
     
-    def write_expenses_to_xls(self, xls_path: str, expenses: List[Dict]):
+    def write_expenses_to_xls(self, xls_path: str, expenses: List[Dict], progress_callback=None):
+        """
+        Write expenses to Excel file
+        
+        Args:
+            xls_path: Path to Excel file
+            expenses: List of expense dictionaries
+            progress_callback: Optional callback function(current, total, expense_info) for progress updates
+        """
         if win32 is None:
             raise RuntimeError("pywin32 is required to write .xls via Excel. Please install pywin32.")
 
@@ -77,7 +138,8 @@ class ExcelWriterXls:
             
             # OLD METHOD: Use stored knowledge or learn
             structure = None
-            knowledge = self.knowledge_base.load_knowledge()
+            # Ensure knowledge is loaded synchronously before proceeding
+            knowledge = self._ensure_knowledge_loaded()
             
             if knowledge:
                 print("Using stored Excel format knowledge...")
@@ -122,10 +184,8 @@ class ExcelWriterXls:
                 if structure:
                     print(f"Loaded structure: target_sheet={self.sheet_name}, header_row={structure['header_row']}")
                 
-                # Initialize auto-filler and user prompter
-                self.auto_filler = AutoFiller(knowledge.get('auto_fill_rules', {})) if 'auto_fill_rules' in knowledge else None
-                # Use non-interactive mode by default (can be changed if needed)
-                self.user_prompter = UserPrompter(knowledge.get('user_prompt_rules', {}), non_interactive=True) if 'user_prompt_rules' in knowledge else None
+                # Initialize auto-filler and user prompter - MUST happen before any code uses them
+                self._initialize_from_knowledge(knowledge)
             
             else:
                 # Fallback: Analyze Excel structure with DeepSeek if available
@@ -379,6 +439,13 @@ class ExcelWriterXls:
             
             current_row = data_start_row
 
+            # Ensure knowledge is loaded and user_prompter/auto_filler are initialized before using them
+            # This is a safety check - they should already be initialized above, but ensure it here too
+            if not self._knowledge_loaded:
+                knowledge = self._ensure_knowledge_loaded()
+                if knowledge:
+                    self._initialize_from_knowledge(knowledge)
+
             # Apply user prompts if needed
             if self.user_prompter:
                 print("\nChecking for fields requiring user input...")
@@ -387,6 +454,13 @@ class ExcelWriterXls:
             # Write data rows according to structure
             for idx, expense in enumerate(expenses, start=1):
                 row = current_row + idx - 1
+                
+                # Update progress
+                if progress_callback:
+                    bill_num = expense.get('receipt_number', f'B{idx}')
+                    vendor = expense.get('vendor', 'Unknown')
+                    expense_info = f"{bill_num} - {vendor}"
+                    progress_callback(idx, len(expenses), expense_info)
                 
                 # Apply auto-fill rules
                 auto_filled = {}

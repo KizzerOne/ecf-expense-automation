@@ -21,8 +21,17 @@ currency: "CNY"
 # DeepSeek API Settings (for AI-powered extraction)
 # Also supports AI-Trader style envs: OPENAI_API_KEY and OPENAI_API_BASE
 use_deepseek: true
-deepseek_model: "deepseek-chat"
+deepseek_model: "deepseek-chat"  # Base model - most reliable and widely available
+deepseek_model_fallbacks: ["deepseek-chat"]  # Fallback to base model if primary fails
 deepseek_api_url: "https://api.deepseek.com/v1/chat/completions"
+
+# Qwen API Settings (Alibaba Cloud DashScope - alternative to DeepSeek)
+# Set QWEN_API_KEY or DASHSCOPE_API_KEY environment variable
+use_qwen: false  # Set to true to use Qwen API instead of or as fallback to DeepSeek
+qwen_model: "qwen-plus"  # Available models: qwen-plus, qwen-turbo, qwen-max
+qwen_model_fallbacks: ["qwen-plus", "qwen-turbo", "qwen-max"]
+qwen_api_url: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+prefer_qwen: false  # If true, use Qwen as primary API; if false, use as fallback only
 
 # Excel Knowledge Base (learned from samples)
 knowledge_base_file: "excel_format_knowledge.json"

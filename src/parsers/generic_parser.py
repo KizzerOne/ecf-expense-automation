@@ -15,11 +15,13 @@ class GenericParser:
         ]
         
         self.amount_patterns = [
-            r'金额[：:]\s*[¥￥]?\s*(\d+\.?\d*)',
-            r'总计[：:]\s*[¥￥]?\s*(\d+\.?\d*)',
-            r'合计[：:]\s*[¥￥]?\s*(\d+\.?\d*)',
-            r'[¥￥]\s*(\d+\.?\d*)',
-            r'(\d+\.?\d*)\s*元',
+            # Prioritize total amounts (most reliable)
+            r'价税合计.*?[¥￥]\s*(\d+\.?\d*)',  # Total including tax (价税合计)
+            r'合计[：:]\s*[¥￥]?\s*(\d+\.?\d*)',  # Total (合计)
+            r'总计[：:]\s*[¥￥]?\s*(\d+\.?\d*)',  # Grand total (总计)
+            r'金额[：:]\s*[¥￥]?\s*(\d+\.?\d*)',  # Amount (金额)
+            r'[¥￥]\s*(\d+\.?\d*)',  # Any amount with currency symbol
+            r'(\d+\.?\d*)\s*元',  # Amount with 元
         ]
     
     def parse(self, text: str, filename: str = "") -> Dict:
@@ -72,15 +74,39 @@ class GenericParser:
         return None
     
     def _extract_amount(self, text: str) -> Optional[float]:
-        """Extract amount from text"""
-        for pattern in self.amount_patterns:
-            match = re.search(pattern, text)
+        """Extract amount from text, prioritizing total amounts"""
+        # First, try to find total amounts explicitly (most reliable)
+        total_patterns = [
+            r'价税合计.*?[¥￥]\s*(\d+\.?\d*)',  # Total including tax (价税合计)
+            r'合计[：:]\s*[¥￥]?\s*(\d+\.?\d*)',  # Total (合计)
+            r'总计[：:]\s*[¥￥]?\s*(\d+\.?\d*)',  # Grand total (总计)
+        ]
+        
+        for pattern in total_patterns:
+            match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
             if match:
                 try:
                     amount_str = match.group(1)
-                    return float(amount_str)
+                    amount = float(amount_str)
+                    # Validate: total should be reasonable (not negative, not too large)
+                    if amount > 0 and amount < 1000000:
+                        return amount
                 except:
                     continue
+        
+        # Fallback to other patterns
+        for pattern in self.amount_patterns:
+            if pattern not in total_patterns:  # Skip patterns we already tried
+                match = re.search(pattern, text)
+                if match:
+                    try:
+                        amount_str = match.group(1)
+                        amount = float(amount_str)
+                        # Validate: amount should be reasonable
+                        if amount > 0 and amount < 1000000:
+                            return amount
+                    except:
+                        continue
         return None
     
     def _extract_vendor(self, text: str, filename: str) -> Optional[str]:

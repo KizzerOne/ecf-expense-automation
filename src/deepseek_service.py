@@ -1,6 +1,7 @@
-"""Enhanced DeepSeek API service layer with improved methods and utilities"""
-from typing import Dict, List, Optional, Any, Callable
+"""Enhanced LLM API service layer with improved methods and utilities"""
+from typing import Dict, List, Optional, Any, Callable, Union
 from .deepseek_api import DeepSeekAPI
+from .qwen_api import QwenAPI
 import json
 import re
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 
 class DeepSeekService:
     """
-    Enhanced service layer for DeepSeek API with:
+    Enhanced service layer for LLM APIs (DeepSeek or Qwen) with:
     - Structured prompt templates
     - Batch processing support
     - Response caching (optional)
@@ -16,16 +17,28 @@ class DeepSeekService:
     - Response validation and parsing
     """
     
-    def __init__(self, deepseek_api: DeepSeekAPI, enable_cache: bool = False):
+    def __init__(self, api: Union[DeepSeekAPI, QwenAPI], enable_cache: bool = False):
         """
-        Initialize DeepSeek service
+        Initialize LLM service
         
         Args:
-            deepseek_api: DeepSeekAPI instance
+            api: DeepSeekAPI or QwenAPI instance
             enable_cache: Whether to enable response caching
         """
-        self.api = deepseek_api
+        self.api = api
         self.cache = {} if enable_cache else None
+        self.description_learning = self._load_description_learning()
+    
+    def _load_description_learning(self) -> Dict:
+        """Load learned description patterns from file"""
+        try:
+            learning_file = Path('description_learning.json')
+            if learning_file.exists():
+                with open(learning_file, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        return {}
     
     def extract_expense_with_template(
         self, 
@@ -88,6 +101,9 @@ class DeepSeekService:
         if custom_fields:
             fields.extend(custom_fields)
         
+        # Build description extraction instructions from learned patterns
+        description_instructions = self._build_description_instructions()
+        
         prompt = f"""Extract expense information from this receipt/invoice using the following template:
 
 TEMPLATE: {template_name}
@@ -102,12 +118,21 @@ ADDITIONAL RULES:
 - Amounts must be numeric values only
 - Vendor names should be normalized (e.g., restaurants -> "Restaurant", DiDi companies -> "DiDi")
 - Categories: Transportation, Meals, Mobile, Other
+- IMPORTANT: Coffee expenses should be categorized as "Meals", not "Other"
 - For Transportation expenses, split amount into amount_excluding_vat and vat_amount (6% VAT for DiDi)
+
+{description_instructions}
 
 Filename: {filename}
 
 Receipt Text:
-{pdf_text[:3000]}
+{pdf_text[:4000]}
+
+IMPORTANT FOR MEAL DESCRIPTIONS:
+- Look for the '备注' (notes/remarks) field in the PDF
+- If '备注' contains a pattern like 'Company Name (person name)' or 'Company Name person name' (e.g., '上汽海外出行 zhouxiangyu' or '上汽海外出行(zhouxiangyu)' or '智元机器人 (pengsiwei)'), extract it
+- Format meal descriptions as: 'Service Name - Company Name (person name)' when this pattern is found
+- Examples: '餐饮服务 - 上汽海外出行 (zhouxiangyu)', '餐饮服务 - 智元机器人 (pengsiwei)'
 
 Return ONLY valid JSON matching this structure:
 {{
@@ -290,7 +315,9 @@ Return ONLY valid JSON:"""
         if knowledge_base:
             extraction_rules = knowledge_base.get('extraction_rules', {})
             if extraction_rules:
-                kb_context = f"\nLEARNED EXTRACTION RULES:\n{json.dumps(extraction_rules, indent=2, ensure_ascii=False)[:1000]}"
+                # Limit knowledge base context to avoid prompt length issues
+                kb_json = json.dumps(extraction_rules, indent=2, ensure_ascii=False)
+                kb_context = f"\nLEARNED EXTRACTION RULES:\n{kb_json[:800]}"
         
         pattern_context = ""
         if previous_expenses:
@@ -299,20 +326,55 @@ Return ONLY valid JSON:"""
             vendors = [e.get('vendor') for e in previous_expenses[:5] if e.get('vendor')]
             pattern_context = f"\nPATTERNS FROM PREVIOUS EXPENSES:\n- Common categories: {', '.join(set(categories))}\n- Common vendors: {', '.join(set(vendors))}"
         
+        # Limit PDF text to ensure total prompt stays within limits
+        # DeepSeek API typically has limits around 32k tokens, but we'll be conservative
+        pdf_text_limit = 3500  # Increased to ensure 备注 field is included
+        
+        # Build description extraction instructions
+        description_instructions = self._build_description_instructions()
+        
         prompt = f"""Extract expense information with intelligent context awareness:
 
 {kb_context}
 {pattern_context}
 
+{description_instructions}
+
 CURRENT RECEIPT:
 Filename: {filename}
-Text: {pdf_text[:3000]}
+Text: {pdf_text[:pdf_text_limit]}
+
+CRITICAL FOR MEAL DESCRIPTIONS:
+- Check the '备注' (notes/remarks) field in the PDF text above
+- Look for patterns like 'Company Name (person name)' or 'Company Name person name'
+- Examples: '上汽海外出行 zhouxiangyu', '上汽海外出行(zhouxiangyu)', '智元机器人 (pengsiwei)'
+- If found, format as: 'Service Name - Company Name (person name)'
+- Examples: '餐饮服务 - 上汽海外出行 (zhouxiangyu)', '餐饮服务 - 智元机器人 (pengsiwei)'
 
 Apply learned patterns and extract:
 - date, amount, vendor (normalized), category, description
 - For DiDi/Transportation: split into amount_excluding_vat and vat_amount
 - Use consistent vendor naming from patterns
 - All output in English
+
+Return ONLY valid JSON:"""
+        
+        # Check prompt length and warn if too long
+        prompt_length = len(prompt)
+        if prompt_length > 8000:  # Conservative limit
+            # Fallback to simpler extraction without knowledge base if prompt is too long
+            prompt = f"""Extract expense information from this receipt:
+
+Filename: {filename}
+Text: {pdf_text[:3000]}
+
+Extract:
+- date (YYYY-MM-DD)
+- amount (numeric)
+- vendor (normalized English name)
+- category (Transportation/Meals/Mobile/Other)
+- description
+- For Transportation: amount_excluding_vat and vat_amount
 
 Return ONLY valid JSON:"""
         
@@ -402,6 +464,51 @@ Return ONLY valid JSON:"""
                 
         except Exception as e:
             raise Exception(f"DeepSeek service error: {str(e)}")
+    
+    def _build_description_instructions(self) -> str:
+        """Build description extraction instructions from learned patterns"""
+        if not self.description_learning:
+            return ""
+        
+        instructions = ["\nDESCRIPTION EXTRACTION GUIDELINES (learned from user corrections):"]
+        
+        transport_rules = self.description_learning.get('transportation_description_rules', {})
+        if transport_rules:
+            instructions.append("\nFor Transportation expenses:")
+            required = transport_rules.get('required_elements', [])
+            if required:
+                instructions.append(f"  REQUIRED elements: {', '.join(required)}")
+            format_guide = transport_rules.get('format_guidelines', '')
+            if format_guide:
+                instructions.append(f"  Format: {format_guide}")
+            examples = transport_rules.get('examples', [])
+            if examples:
+                instructions.append(f"  Examples: {examples[0] if examples else ''}")
+        
+        meals_rules = self.description_learning.get('meals_description_rules', {})
+        if meals_rules:
+            instructions.append("\nFor Meals expenses:")
+            required = meals_rules.get('required_elements', [])
+            if required:
+                instructions.append(f"  REQUIRED elements: {', '.join(required)}")
+            format_guide = meals_rules.get('format_guidelines', '')
+            if format_guide:
+                instructions.append(f"  Format: {format_guide}")
+            examples = meals_rules.get('examples', [])
+            if examples:
+                instructions.append(f"  Examples: {examples[0] if examples else ''}")
+        
+        general = self.description_learning.get('general_guidelines', [])
+        if general:
+            instructions.append("\nGeneral guidelines:")
+            for guideline in general[:5]:  # Limit to 5 most important
+                instructions.append(f"  - {guideline}")
+        
+        extraction_instructions = self.description_learning.get('extraction_instructions', '')
+        if extraction_instructions:
+            instructions.append(f"\nDetailed extraction instructions:\n{extraction_instructions}")
+        
+        return "\n".join(instructions)
     
     def clear_cache(self):
         """Clear response cache if enabled"""

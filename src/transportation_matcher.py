@@ -511,31 +511,58 @@ Return ONLY valid JSON:"""
         
         # Use DeepSeek to extract and format trips efficiently
         # Extract ALL trips, not just one
+        # Load learned description patterns
+        try:
+            import json
+            learning_file = Path('description_learning.json')
+            if learning_file.exists():
+                with open(learning_file, 'r', encoding='utf-8') as f:
+                    learning_data = json.load(f)
+                    transport_rules = learning_data.get('transportation_description_rules', {})
+                    format_guide = transport_rules.get('format_guidelines', '')
+                    extraction_instructions = learning_data.get('extraction_instructions', '')
+            else:
+                format_guide = ""
+                extraction_instructions = ""
+        except:
+            format_guide = ""
+            extraction_instructions = ""
+        
         prompt = f"""Extract ALL individual trips from transportation travel details and format them according to the required format.
 
 TRAVEL DETAILS TEXT:
 {travel_text[:4000]}
 
-REQUIRED FORMAT (learned from Excel samples):
+REQUIRED FORMAT (learned from user corrections):
 - List EVERY trip found in the travel details
 - Each trip on a separate line
 - Format: "LocationA-LocationB" (hyphen-separated, no arrows or 'to')
-- Use abbreviations: T9, Home, GeoP, etc.
-- English for most descriptions
+- Use the EXACT location names as they appear in the trip table
+- Look for columns labeled '起点' (start/departure) and '终点' (end/arrival), or '出发地' (departure) and '到达地' (arrival)
+- Extract the main location name, removing district prefixes (e.g., "杨浦区|阳光城滨江悦东门" -> "阳光城滨江悦东门")
 - No dates or times (only locations)
+- No amounts, invoice numbers, or administrative information
+
+{format_guide}
+
+{extraction_instructions}
 
 IMPORTANT:
 - You MUST extract and list ALL trips found in the document
 - Do not skip any trips
 - If there are multiple trips in a table or list, include every single one
 - Count the total number of trips and make sure all are included
+- Use the exact location names from the PDF as they appear in the '起点'/'终点' or '出发地'/'到达地' columns
+- For locations with district/area prefixes separated by "|" (e.g., "杨浦区|阳光城滨江悦东门"), use the part after the "|"
+- For locations with multiple parts separated by "-" or other separators, use the main location name
 
 TASK:
 1. Carefully read through the entire travel details text
-2. Identify ALL individual trips (count them)
-3. For each trip, identify origin and destination locations
-4. Format ALL trips as "Origin-Destination" on separate lines
-5. Use consistent location abbreviations (e.g., "T9" not "T9 Building", "Home" not "阳光城")
+2. Identify the trip table with columns for departure and arrival locations
+3. For each row in the table, extract the departure location (起点/出发地) and arrival location (终点/到达地)
+4. Clean the location names: remove district prefixes (e.g., "杨浦区|"), keep the main location name
+5. Format ALL trips as "Origin-Destination" on separate lines
+6. Count the total number of trips and verify all are included
 
 Return ONLY the formatted description, one trip per line. Include ALL trips:
 LocationA-LocationB
@@ -544,16 +571,7 @@ LocationE-LocationF
 LocationG-LocationH
 ... (continue for ALL trips)
 
-Example output (for a document with 4 trips):
-T9-Autolink
-Autolink-Home
-T9-Pigent
-Pigent-Puhua
-
-Example output (for a document with 1 trip):
-T9-Home
-
-IMPORTANT: Extract and list EVERY trip found in the document. Do not miss any."""
+IMPORTANT: Extract and list EVERY trip found in the document. Do not miss any. Use exact location names from the PDF."""
         
         try:
             # Increase max_tokens to handle multiple trips
@@ -595,10 +613,31 @@ IMPORTANT: Extract and list EVERY trip found in the document. Do not miss any.""
         combined = {}
         
         # Use invoice data for financial fields
+        # Calculate total amount (pre-tax + VAT) for summary purposes
+        total_amount = invoice_data.get('total_amount') or invoice_data.get('amount')
+        amount_excl = invoice_data.get('amount_excluding_vat')
+        vat = invoice_data.get('vat_amount')
+        
+        # If we have pre-tax and VAT, calculate total
+        if amount_excl is not None and vat is not None:
+            total_amount = float(amount_excl) + float(vat)
+        # If we only have total_amount, use it
+        elif total_amount is None:
+            # Fallback: try to calculate from pre-tax or VAT if available
+            if amount_excl is not None:
+                # Estimate VAT (6% for transportation)
+                estimated_vat = float(amount_excl) * 0.06
+                total_amount = float(amount_excl) + estimated_vat
+            elif vat is not None:
+                # Estimate pre-tax from VAT (VAT = pre-tax * 0.06, so pre-tax = VAT / 0.06)
+                estimated_pre_tax = float(vat) / 0.06
+                total_amount = estimated_pre_tax + float(vat)
+        
         combined.update({
-            'amount_excluding_vat': invoice_data.get('amount_excluding_vat'),
-            'vat_amount': invoice_data.get('vat_amount'),
-            'total_amount': invoice_data.get('total_amount') or invoice_data.get('amount'),
+            'amount_excluding_vat': amount_excl,
+            'vat_amount': vat,
+            'total_amount': total_amount,
+            'amount': total_amount,  # Set amount field for summary calculation
             'invoice_number': invoice_data.get('invoice_number'),
             'date': invoice_data.get('date'),
             'vendor': invoice_data.get('vendor', 'Transportation Service'),

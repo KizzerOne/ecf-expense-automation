@@ -9,7 +9,22 @@ class DeepSeekAPI:
     
     def __init__(self, api_key: str, model: str = "deepseek-chat", 
                  api_url: str = "https://api.deepseek.com/v1/chat/completions",
-                 monitor=None):
+                 monitor=None, model_fallbacks: list = None):
+        self.model = model
+        # List of model names to try as fallbacks if primary fails
+        # Use provided fallbacks or default to reliable models
+        if model_fallbacks:
+            # Use provided fallbacks from config
+            self.model_fallbacks = list(model_fallbacks)
+            # Ensure user's model is first if not already in list
+            if model not in self.model_fallbacks:
+                self.model_fallbacks.insert(0, model)
+        else:
+            # Default fallback: only use models that are known to exist
+            # deepseek-chat is the base model and most widely available
+            self.model_fallbacks = ["deepseek-chat"]
+            if model not in self.model_fallbacks:
+                self.model_fallbacks.insert(0, model)  # Try user's model first
         """
         Initialize DeepSeek API client
         
@@ -121,114 +136,189 @@ Return ONLY valid JSON, no additional text:"""
         }
         
         error_occurred = None
-        for attempt in range(max_retries):
-            try:
-                # Use longer timeout for comprehensive training requests or large direct fill requests
-                timeout_value = 180 if len(prompt) > 10000 else (getattr(self, '_default_timeout', 30))
-                response = requests.post(
-                    self.api_url,
-                    headers=self.headers,
-                    json=payload,
-                    timeout=timeout_value
-                )
+        models_to_try = [self.model] + [m for m in self.model_fallbacks if m != self.model]
+        
+        for model_to_use in models_to_try:
+            payload['model'] = model_to_use  # Update payload with current model
+            
+            for attempt in range(max_retries):
+                try:
+                    # Use longer timeout for comprehensive training requests or large direct fill requests
+                    timeout_value = 180 if len(prompt) > 10000 else (getattr(self, '_default_timeout', 30))
+                    response = requests.post(
+                        self.api_url,
+                        headers=self.headers,
+                        json=payload,
+                        timeout=timeout_value
+                    )
+                    
+                    # Check status code before parsing
+                    if response.status_code != 200:
+                        status_code = response.status_code
+                        error_detail = ""
+                        
+                        # Try to extract error message from response
+                        try:
+                            error_response = response.json()
+                            if 'error' in error_response:
+                                api_error = error_response['error']
+                                if isinstance(api_error, dict):
+                                    error_message = api_error.get('message', '')
+                                    error_type = api_error.get('type', '')
+                                    error_detail = f"{error_type}: {error_message}" if error_type else error_message
+                                elif isinstance(api_error, str):
+                                    error_detail = api_error
+                        except:
+                            pass
+                        
+                        # Fallback to status code based messages
+                        if not error_detail:
+                            if status_code == 400:
+                                error_detail = "Bad Request - Check prompt length and format (may be too long or invalid)"
+                            elif status_code == 401:
+                                error_detail = "Authentication failed - Check your API key"
+                            elif status_code == 403:
+                                error_detail = "Access forbidden - Check API key permissions"
+                            elif status_code == 429:
+                                error_detail = "Rate limit exceeded - Too many requests"
+                            elif status_code == 500:
+                                error_detail = "DeepSeek server error - Try again later"
+                            elif status_code == 503:
+                                error_detail = "Service unavailable - Try again later"
+                            else:
+                                error_detail = f"HTTP {status_code} error"
+                        
+                        # For 400 errors with "Model Not Exist", try next model
+                        if status_code == 400 and ("Model Not Exist" in error_detail or ("model" in error_detail.lower() and "not exist" in error_detail.lower())):
+                            prompt_length = len(prompt)
+                            error_detail += f" (Prompt length: {prompt_length} chars, Model: {model_to_use})"
+                            # Break inner loop to try next model
+                            if model_to_use != models_to_try[-1]:
+                                print(f"  Model '{model_to_use}' not available, trying next model...")
+                                break
+                        
+                        # For 400 errors (non-model), log prompt length
+                        if status_code == 400:
+                            prompt_length = len(prompt)
+                            error_detail += f" (Prompt length: {prompt_length} chars)"
+                        
+                        if attempt < max_retries - 1:
+                            wait_time = (attempt + 1) * 2
+                            time.sleep(wait_time)
+                            continue
+                        else:
+                            # If this was the last model to try, raise error
+                            if model_to_use == models_to_try[-1]:
+                                error_occurred = f"{error_detail} (Status: {status_code})"
+                                raise Exception(f"DeepSeek API Error: {error_occurred}")
+                            # Otherwise, break to try next model
+                            break
+                    
+                    # Success - parse and return
+                    response.raise_for_status()
+                    result = response.json()
+                    
+                    # Update model to the one that worked
+                    self.model = model_to_use
+                    
+                    # Record successful call
+                    if self.monitor and call_id:
+                        self.monitor.end_call(call_id, success=True)
+                    
+                    return result
                 
-                # Check status code before parsing
-                if response.status_code != 200:
-                    status_code = response.status_code
+                except requests.exceptions.HTTPError as e:
+                    # Handle specific HTTP errors
+                    status_code = e.response.status_code if hasattr(e, 'response') and e.response else None
                     error_detail = ""
                     
-                    if status_code == 401:
-                        error_detail = "Authentication failed - Check your API key"
-                    elif status_code == 403:
-                        error_detail = "Access forbidden - Check API key permissions"
-                    elif status_code == 429:
-                        error_detail = "Rate limit exceeded - Too many requests"
-                    elif status_code == 500:
-                        error_detail = "DeepSeek server error - Try again later"
-                    elif status_code == 503:
-                        error_detail = "Service unavailable - Try again later"
-                    else:
-                        error_detail = f"HTTP {status_code} error"
+                    # Try to extract error message
+                    try:
+                        if hasattr(e, 'response') and e.response:
+                            error_response = e.response.json()
+                            if 'error' in error_response:
+                                api_error = error_response['error']
+                                if isinstance(api_error, dict):
+                                    error_message = api_error.get('message', '')
+                                    error_type = api_error.get('type', '')
+                                    error_detail = f"{error_type}: {error_message}" if error_type else error_message
+                    except:
+                        pass
+                    
+                    if not error_detail:
+                        if status_code == 401:
+                            error_detail = "Authentication failed - Check your API key"
+                        elif status_code == 403:
+                            error_detail = "Access forbidden - Check API key permissions"
+                        elif status_code == 429:
+                            error_detail = "Rate limit exceeded - Too many requests"
+                        elif status_code == 500:
+                            error_detail = "DeepSeek server error - Try again later"
+                        elif status_code == 503:
+                            error_detail = "Service unavailable - Try again later"
+                        else:
+                            error_detail = f"HTTP {status_code} error"
+                    
+                    # Check for model error and try next model
+                    if status_code == 400 and ("Model Not Exist" in error_detail or ("model" in error_detail.lower() and "not exist" in error_detail.lower())):
+                        if model_to_use != models_to_try[-1]:
+                            print(f"  Model '{model_to_use}' not available, trying next model...")
+                            break  # Try next model
                     
                     if attempt < max_retries - 1:
                         wait_time = (attempt + 1) * 2
                         time.sleep(wait_time)
                         continue
                     else:
-                        error_occurred = f"{error_detail} (Status: {status_code})"
-                        raise Exception(f"DeepSeek API Error: {error_occurred}")
-                
-                response.raise_for_status()
-                result = response.json()
-                
-                # Record successful call
-                if self.monitor and call_id:
-                    self.monitor.end_call(call_id, success=True)
-                
-                return result
-                
-            except requests.exceptions.HTTPError as e:
-                # Handle specific HTTP errors
-                status_code = e.response.status_code if hasattr(e, 'response') and e.response else None
-                error_detail = ""
-                
-                if status_code == 401:
-                    error_detail = "Authentication failed - Check your API key"
-                elif status_code == 403:
-                    error_detail = "Access forbidden - Check API key permissions"
-                elif status_code == 429:
-                    error_detail = "Rate limit exceeded - Too many requests"
-                elif status_code == 500:
-                    error_detail = "DeepSeek server error - Try again later"
-                elif status_code == 503:
-                    error_detail = "Service unavailable - Try again later"
-                else:
-                    error_detail = f"HTTP {status_code} error"
-                
-                if attempt < max_retries - 1:
-                    wait_time = (attempt + 1) * 2
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    error_occurred = f"{error_detail} (Status: {status_code})"
-                    raise Exception(f"DeepSeek API Error: {error_occurred}")
-                    
-            except requests.exceptions.ConnectionError as e:
-                if attempt < max_retries - 1:
-                    wait_time = (attempt + 1) * 2
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    error_occurred = "Connection failed - Check your internet connection"
-                    raise Exception(f"DeepSeek API Error: {error_occurred}")
-                    
-            except requests.exceptions.Timeout as e:
-                if attempt < max_retries - 1:
-                    wait_time = (attempt + 1) * 2
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    error_occurred = "Request timeout - API took too long to respond"
-                    raise Exception(f"DeepSeek API Error: {error_occurred}")
-                    
-            except requests.exceptions.RequestException as e:
-                if attempt < max_retries - 1:
-                    wait_time = (attempt + 1) * 2
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    error_occurred = f"Request failed after {max_retries} attempts - {str(e)}"
-                    raise Exception(f"DeepSeek API Error: {error_occurred}")
-                    
-            except Exception as e:
-                # Catch any other exceptions
-                error_occurred = str(e)
-                if attempt < max_retries - 1:
-                    wait_time = (attempt + 1) * 2
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    raise
+                        if model_to_use == models_to_try[-1]:
+                            error_occurred = f"{error_detail} (Status: {status_code})"
+                            raise Exception(f"DeepSeek API Error: {error_occurred}")
+                        break  # Try next model
+                        
+                except requests.exceptions.ConnectionError as e:
+                    if attempt < max_retries - 1:
+                        wait_time = (attempt + 1) * 2
+                        time.sleep(wait_time)
+                        continue
+                    else:
+                        if model_to_use == models_to_try[-1]:
+                            error_occurred = "Connection failed - Check your internet connection"
+                            raise Exception(f"DeepSeek API Error: {error_occurred}")
+                        break  # Try next model
+                        
+                except requests.exceptions.Timeout as e:
+                    if attempt < max_retries - 1:
+                        wait_time = (attempt + 1) * 2
+                        time.sleep(wait_time)
+                        continue
+                    else:
+                        if model_to_use == models_to_try[-1]:
+                            error_occurred = "Request timeout - API took too long to respond"
+                            raise Exception(f"DeepSeek API Error: {error_occurred}")
+                        break  # Try next model
+                        
+                except requests.exceptions.RequestException as e:
+                    if attempt < max_retries - 1:
+                        wait_time = (attempt + 1) * 2
+                        time.sleep(wait_time)
+                        continue
+                    else:
+                        if model_to_use == models_to_try[-1]:
+                            error_occurred = f"Request failed after {max_retries} attempts - {str(e)}"
+                            raise Exception(f"DeepSeek API Error: {error_occurred}")
+                        break  # Try next model
+                        
+                except Exception as e:
+                    # Catch any other exceptions
+                    error_occurred = str(e)
+                    if attempt < max_retries - 1:
+                        wait_time = (attempt + 1) * 2
+                        time.sleep(wait_time)
+                        continue
+                    else:
+                        if model_to_use == models_to_try[-1]:
+                            raise
+                        break  # Try next model
         
         # If we get here, all retries failed
         error_occurred = "Failed to make API request after all retries"
